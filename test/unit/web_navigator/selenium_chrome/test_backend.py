@@ -687,3 +687,99 @@ def test_drv_does_not_kill_chrome_when_selenium_attach_fails(mock_webdriver, moc
     proc.kill.assert_not_called()
     assert backend._chrome_proc is proc
     assert backend._driver is None
+
+
+@patch("browden.web_navigator.selenium_chrome.backend._reattach_to_running")
+@patch("browden.web_navigator.selenium_chrome.backend._launch_chrome")
+@patch("browden.web_navigator.selenium_chrome.backend.webdriver")
+def test_drv_reattaches_to_our_live_chrome_instead_of_refusing(
+        mock_webdriver, mock_launch, mock_reattach):
+    """A dropped driver with our Chrome alive and answering DevTools is reattached.
+
+    Without this the server stayed wedged: the Chrome it launched was healthy,
+    but every call raised "not responding over DevTools" until a restart.
+    """
+    dead = _make_fake_driver(dead=True)
+    alive = _make_fake_driver()
+    mock_reattach.return_value = alive
+    backend = _backend()
+    backend._driver = dead
+    live_proc = MagicMock(name="live_chrome")
+    live_proc.poll.return_value = None
+    live_proc.pid = 4242
+    backend._chrome_proc = live_proc
+
+    assert backend._drv() is alive
+    mock_reattach.assert_called_once_with(4242)
+    assert backend._driver is alive
+    live_proc.terminate.assert_not_called()
+    live_proc.kill.assert_not_called()
+    mock_launch.assert_not_called()
+
+
+@patch("browden.web_navigator.selenium_chrome.backend._reattach_to_running")
+@patch("browden.web_navigator.selenium_chrome.backend._launch_chrome")
+@patch("browden.web_navigator.selenium_chrome.backend.webdriver")
+def test_drv_still_refuses_when_reattach_fails(mock_webdriver, mock_launch, mock_reattach):
+    mock_reattach.return_value = None
+    backend = _backend()
+    backend._driver = _make_fake_driver(dead=True)
+    live_proc = MagicMock(name="live_chrome")
+    live_proc.poll.return_value = None
+    live_proc.pid = 4242
+    backend._chrome_proc = live_proc
+
+    with pytest.raises(ChromeLaunchError, match="PID 4242"):
+        backend._drv()
+    mock_launch.assert_not_called()
+    live_proc.terminate.assert_not_called()
+    live_proc.kill.assert_not_called()
+
+
+@patch("browden.web_navigator.selenium_chrome.backend._reattach_to_running")
+@patch("browden.web_navigator.selenium_chrome.backend._launch_chrome")
+@patch("browden.web_navigator.selenium_chrome.backend.webdriver")
+@_posix_lock
+def test_drv_reattaches_to_chrome_already_holding_the_profile(
+        mock_webdriver, mock_launch, mock_reattach, tmp_path):
+    """After a server restart the old Chrome still holds the profile: attach, don't stack."""
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    (profile / "SingletonLock").symlink_to(f"testhost-{os.getpid()}")
+    alive = _make_fake_driver()
+    mock_reattach.return_value = alive
+    backend = _backend(profile_dir=str(profile))
+
+    assert backend._drv() is alive
+    mock_reattach.assert_called_once_with(os.getpid())
+    mock_launch.assert_not_called()
+    assert backend._chrome_proc is None  # not ours, so this server never terminates it
+
+
+def test_reattach_to_running_attaches_on_the_port_in_the_chrome_command_line():
+    cmd = (
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome "
+        "--user-data-dir=/p --remote-debugging-port=60241 --no-first-run\n"
+    )
+    fake = _make_fake_driver()
+    with patch.object(backend.subprocess, "run", return_value=MagicMock(stdout=cmd)), \
+            patch("browden.web_navigator.selenium_chrome.backend.webdriver") as mock_webdriver:
+        mock_webdriver.Chrome.return_value = fake
+        assert backend._reattach_to_running(4242) is fake
+    assert _debugger_address(mock_webdriver) == "127.0.0.1:60241"
+
+
+def test_reattach_to_running_returns_none_without_a_debugging_port_flag():
+    with patch.object(backend.subprocess, "run",
+                      return_value=MagicMock(stdout="Google Chrome --no-first-run\n")), \
+            patch("browden.web_navigator.selenium_chrome.backend.webdriver") as mock_webdriver:
+        assert backend._reattach_to_running(4242) is None
+    mock_webdriver.Chrome.assert_not_called()
+
+
+def test_reattach_to_running_returns_none_when_attach_fails():
+    cmd = "Google Chrome --remote-debugging-port=60241\n"
+    with patch.object(backend.subprocess, "run", return_value=MagicMock(stdout=cmd)), \
+            patch("browden.web_navigator.selenium_chrome.backend.webdriver") as mock_webdriver:
+        mock_webdriver.Chrome.side_effect = Exception("not reachable")
+        assert backend._reattach_to_running(4242) is None

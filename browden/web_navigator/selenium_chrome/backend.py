@@ -386,6 +386,37 @@ def _refuse_held_profile(profile_dir: Path) -> None:
         )
 
 
+def _reattach_to_running(pid: int):
+    """Attach Selenium to an already-running Chrome whose DevTools port answers.
+
+    The port comes from that process's own ``--remote-debugging-port=`` flag.
+    Returns the driver, or None if the port is unknown or the attach fails.
+    Never launches or kills Chrome.
+    """
+    try:
+        cmd = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+    except Exception:
+        return None
+    flag = "--remote-debugging-port="
+    if flag not in cmd:
+        return None
+    port_text = cmd.split(flag, 1)[1].split()[0]
+    if not port_text.isdigit():
+        return None
+    opts = ChromeOptions()
+    opts.add_experimental_option("debuggerAddress", f"127.0.0.1:{int(port_text)}")
+    try:
+        drv = webdriver.Chrome(options=opts)
+        logger.info(f"Reattached to running Chrome PID {pid} on port {port_text}")
+        return drv
+    except Exception as e:
+        logger.warning(f"Reattach to Chrome PID {pid} on port {port_text} failed: {e}")
+        return None
+
+
 def _lexists(path: Path) -> bool:
     """True if ``path`` exists *or* is a dangling symlink (``exists()`` is False)."""
     try:
@@ -582,6 +613,13 @@ class SeleniumChromeBackend(WebNavigatorBackend):
         # A failed probe has already detached the driver, not killed Chrome.
         if self._session_alive(True):
             return self._driver
+        # Our Chrome may still be alive with DevTools answering even though the
+        # driver was dropped: reattach to it instead of refusing forever.
+        if self._chrome_proc_running():
+            drv = _reattach_to_running(self._chrome_proc.pid)
+            if drv is not None:
+                self._driver = drv
+                return drv
         # A Chrome we launched (or one whose SingletonLock is still live) must
         # not be stacked with a second instance — that is the cookie-wipe path.
         if self._chrome_proc_running():
@@ -592,6 +630,14 @@ class SeleniumChromeBackend(WebNavigatorBackend):
                 f"{self._chrome_proc.pid} yourself if it is stuck.",
                 proc=self._chrome_proc,
             )
+        # Chrome already holding this profile (e.g. left over after a server
+        # restart): attach to it if its DevTools answers, never stack another.
+        holder = _profile_holder_pid(self._profile_dir)
+        if holder is not None:
+            drv = _reattach_to_running(holder)
+            if drv is not None:
+                self._driver = drv
+                return drv
         _refuse_held_profile(self._profile_dir)
         profile = self._profile_dir
         logger.info(f"Starting new Chrome session (profile={profile})")
